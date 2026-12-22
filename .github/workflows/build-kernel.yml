@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev cpio zip unzip rsync \
-            python3 perl ca-certificates git
+            device-tree-compiler python3 perl ca-certificates git
 
       - name: Fetch clang r416183b toolchain
         run: |
@@ -163,11 +163,12 @@ jobs:
         run: |
           set -euo pipefail
           export ARCH=arm64
-          make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 dtbs 2>&1 | tee -a build.log || {
-            echo "dtbs target failed, checking for gta4l.dtb anyway";
-            ls -l "${KERNEL_OUT}"/arch/arm64/boot/dts/vendor/qcom/*.dtb || true;
-            exit 1;
-          }
+          # The in-tree dtc from 4.19 cannot generate overlay fixups and aborts on
+          # *.dtbo (P85946-qrd-overlay.dtbo). Lineage passes a prebuilt dtc through
+          # TARGET_KERNEL_ADDITIONAL_FLAGS for the same reason; use the distro dtc.
+          make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 DTC=/usr/bin/dtc dtbs 2>&1 | tee -a build.log
+          ls -l "${KERNEL_OUT}"/arch/arm64/boot/dts/vendor/qcom/gta4l.dtb \
+                "${KERNEL_OUT}"/arch/arm64/boot/dts/vendor/qcom/P85946-qrd-overlay.dtbo
 
       - name: Build kernel modules
         run: |
@@ -190,9 +191,9 @@ jobs:
           make -s O="${OUT}" ARCH=arm64 savedefconfig
           cp "${OUT}/defconfig" "${STAGE}/config/savedefconfig" || true
 
-          # Device trees
+          # Device trees: gta4l.dtb (boot.img dtb) and the gta4l overlay (dtbo.img)
           find "${OUT}/arch/arm64/boot/dts" -name "gta4l*.dtb" -exec cp {} "${STAGE}/dtb/" \; || true
-          find "${OUT}/arch/arm64/boot/dts" -name "*.dtbo" -exec cp {} "${STAGE}/dtb/" \; || true
+          cp "${OUT}/arch/arm64/boot/dts/vendor/qcom/P85946-qrd-overlay.dtbo" "${STAGE}/dtb/" 2>/dev/null || true
 
           # Kernel modules (vendored module layout used by Lineage)
           find "${OUT}" -name "*.ko" -exec cp --parents {} "${STAGE}/modules/" \;
