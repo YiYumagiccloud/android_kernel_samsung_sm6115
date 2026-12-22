@@ -1,13 +1,10 @@
-name: Build gta4l (SM-T505 / sm6115) kernel
+name: Build gta4l (SM-T505 / sm6115) kernel + AnyKernel3 (SukiSU-Nova + SUSFS)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - ci/gta4l-kernel-build
-    paths:
-      - '.github/workflows/build-kernel.yml'
-      - 'scripts/Makefile.extrawarn'
 
 permissions:
   contents: read
@@ -23,6 +20,8 @@ env:
   # (must match TARGET_KERNEL_CONFIG in device/samsung/gta4l-common/BoardConfigCommon.mk)
   BASE_DEFCONFIG: arch/arm64/configs/vendor/bengal-perf_defconfig
   FRAGMENT_CONFIG: arch/arm64/configs/vendor/gta4l-common.config
+  # Extra fragment that turns on SukiSU-Nova (manual/inline hooks) + SUSFS v2.4.0
+  SUKISU_CONFIG: arch/arm64/configs/vendor/gta4l-sukisu.config
 
 jobs:
   build:
@@ -57,7 +56,7 @@ jobs:
           "$HOME/clang-r416183b/bin/clang" --version
           echo "$HOME/clang-r416183b/bin" >> "$GITHUB_PATH"
 
-      - name: Configure kernel (merge defconfig + gta4l fragment)
+      - name: Configure kernel (merge defconfig + gta4l + sukisu fragments)
         run: |
           set -euo pipefail
           export ARCH=arm64
@@ -66,18 +65,18 @@ jobs:
           echo ">>> Step 1: base defconfig (${BASE_DEFCONFIG})"
           make -s O="${KERNEL_OUT}" vendor/bengal-perf_defconfig
 
-          echo ">>> Step 2: merge gta4l-common fragment into base config"
+          echo ">>> Step 2: merge gta4l-common + SukiSU/SUSFS fragments into base config"
           # merge_config.sh must run with ARCH exported, otherwise its internal
           # `make alldefconfig` falls back to the host arch.
           scripts/kconfig/merge_config.sh -m -O "${KERNEL_OUT}" \
-            "${BASE_DEFCONFIG}" "${FRAGMENT_CONFIG}"
+            "${BASE_DEFCONFIG}" "${FRAGMENT_CONFIG}" "${SUKISU_CONFIG}"
 
           echo ">>> Step 3: resolve dependencies"
           make -s O="${KERNEL_OUT}" olddefconfig
 
           cp "${KERNEL_OUT}/.config" "${KERNEL_OUT}/.config.merged"
 
-          echo ">>> Step 4: verify gta4l/Samsung options survived the merge"
+          echo ">>> Step 4: verify gta4l/Samsung + SukiSU/SUSFS options survived the merge"
           python3 - <<'PY'
           import re, sys
 
@@ -98,6 +97,7 @@ jobs:
 
           merged = parse('out/.config')
           frag = parse('arch/arm64/configs/vendor/gta4l-common.config')
+          sukisu = parse('arch/arm64/configs/vendor/gta4l-sukisu.config')
 
           expected = {
               'CONFIG_GTA4L_DTB': 'y',
@@ -122,6 +122,14 @@ jobs:
           expected = {k: v for k, v in expected.items() if v is not None}
 
           failed = False
+          # SukiSU-Nova + SUSFS feature set must be enabled exactly as requested.
+          for key, val in sukisu.items():
+              got = merged.get(key, '<missing>')
+              status = 'OK' if got == val else 'FAIL'
+              if status == 'FAIL':
+                  failed = True
+              print(f"{status:4s} {key} = {got} (expected {val})")
+
           for key, val in expected.items():
               got = merged.get(key)
               status = 'OK' if got == val else 'FAIL'
@@ -129,7 +137,7 @@ jobs:
                   failed = True
               print(f"{status:4s} {key} = {got} (expected {val})")
 
-          # Report every fragment entry that did not end up as requested.
+          # Report every gta4l fragment entry that did not end up as requested.
           # CONFIG_ARM64_LSE_ATOMICS has no prompt (derived from
           # ARM64_USE_LSE_ATOMICS), so it can never be forced off from a fragment.
           derived = {'CONFIG_ARM64_LSE_ATOMICS'}
@@ -146,7 +154,7 @@ jobs:
 
           if failed:
               sys.exit(1)
-          print("\nConfig merge verified.")
+          print("\nConfig merge verified (gta4l + SukiSU-Nova + SUSFS).")
           PY
 
           echo ">>> Effective kernel release / config summary"
@@ -175,6 +183,20 @@ jobs:
           set -euo pipefail
           export ARCH=arm64
           make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 modules 2>&1 | tee -a build.log
+
+      - name: Sanity-check built kernel (SukiSU / SUSFS symbols)
+        run: |
+          set -euo pipefail
+          echo "Kernel release: $(cat ${KERNEL_OUT}/include/config/kernel.release)"
+          echo "Image.gz: $(du -h ${KERNEL_OUT}/arch/arm64/boot/Image.gz | cut -f1)"
+          MOD_COUNT=$(find ${KERNEL_OUT} -name '*.ko' | wc -l)
+          echo "Modules: ${MOD_COUNT}"
+          test "${MOD_COUNT}" -eq 31
+          grep -q "CONFIG_KSU=y" ${KERNEL_OUT}/.config
+          grep -q "CONFIG_KSU_SUSFS=y" ${KERNEL_OUT}/.config
+          echo "ksu symbols in System.map: $(grep -c ' ksu_' ${KERNEL_OUT}/System.map || true)"
+          echo "susfs symbols in System.map: $(grep -c ' susfs_' ${KERNEL_OUT}/System.map || true)"
+          grep -q ' susfs_' ${KERNEL_OUT}/System.map
 
       - name: Package artifacts
         if: success()
@@ -206,7 +228,8 @@ jobs:
             echo "commit: ${GITHUB_SHA}"
             echo "run: ${GITHUB_RUN_ID}"
             echo "clang: $("$HOME/clang-r416183b/bin/clang" --version | head -1)"
-            echo "config: ${BASE_DEFCONFIG} + ${FRAGMENT_CONFIG}"
+            echo "config: ${BASE_DEFCONFIG} + ${FRAGMENT_CONFIG} + ${SUKISU_CONFIG}"
+            echo "kernel release: $(cat ${OUT}/include/config/kernel.release)"
           } > "${STAGE}/BUILD_INFO.txt"
           cp build.log "${STAGE}/build.log"
 
@@ -219,12 +242,105 @@ jobs:
           cp "${STAGE}/dtb/gta4l.dtb" quick/ 2>/dev/null || true
           ls -lh quick
 
+      - name: Build AnyKernel3 package (kernel + matching modules)
+        if: success()
+        run: |
+          set -euo pipefail
+          OUT="${KERNEL_OUT}"
+          rm -rf ak3
+          # AnyKernel3 backend (osm0sis), pinned for reproducible output
+          git clone https://github.com/osm0sis/AnyKernel3.git ak3
+          git -C ak3 checkout 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+
+          # gta4l-specific anykernel.sh (TWRP install, boot partition, gta4l device check)
+          cp packaging/anykernel.sh ak3/anykernel.sh
+          chmod 755 ak3/anykernel.sh
+
+          # Kernel image only; ramdisk + dtb stay untouched from the currently flashed boot.img
+          cp "${OUT}/arch/arm64/boot/Image.gz" ak3/Image.gz
+
+          # Matching modules renamed to their installed /vendor/lib/modules names
+          # (TARGET_MODULE_ALIASES from device/samsung/gta4l-common/BoardConfigCommon.mk)
+          mkdir -p ak3/modules/vendor/lib/modules
+          rm -f ak3/modules/vendor/lib/modules/*.ko
+          python3 - <<'PY'
+          import os, shutil, sys
+          out = 'out'
+          dest = 'ak3/modules/vendor/lib/modules'
+          mapping = {}
+          for line in open('packaging/module-map.txt'):
+              line = line.strip()
+              if not line or line.startswith('#'):
+                  continue
+              src, dst = line.split()
+              mapping[src] = dst
+          found = {}
+          for root, _, files in os.walk(out):
+              for f in files:
+                  if f.endswith('.ko'):
+                      found[f] = os.path.join(root, f)
+          missing = sorted(set(mapping) - set(found))
+          extra = sorted(set(found) - set(mapping))
+          if missing:
+              print('ERROR: missing built modules: ' + ', '.join(missing))
+              sys.exit(1)
+          if extra:
+              print('WARNING: unmapped modules (installed as-is): ' + ', '.join(extra))
+              for f in extra:
+                  mapping[f] = f
+          for src, dst in sorted(mapping.items()):
+              if src in found:
+                  shutil.copy2(found[src], os.path.join(dest, dst))
+                  print(f'{src} -> {dst}')
+          print(f'Staged {len(os.listdir(dest))} modules')
+          PY
+          test "$(ls ak3/modules/vendor/lib/modules/*.ko | wc -l)" -eq 31
+
+          # AnyKernel version banner shown in TWRP
+          {
+            echo "gta4l / gta4lwifi (SM-T505 / SM-T500)"
+            echo "Linux $(cat ${OUT}/include/config/kernel.release)"
+            echo "SukiSU-Nova (manual/inline hooks) + SUSFS v2.4.0"
+            echo "commit: ${GITHUB_SHA}"
+            echo "run: ${GITHUB_RUN_ID}"
+          } > ak3/version
+
+          # Flashable AnyKernel3 zip: root must contain META-INF/, anykernel.sh, tools/, Image.gz, modules/
+          rm -f "gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip"
+          (cd ak3 && zip -r -9 "../gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip" . \
+              -x '.git/*' -x '.github/*' -x 'README.md' -x 'LICENSE' >/dev/null)
+          ls -lh "gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip"
+
+          # Standalone module zip (same renamed files, for manual flashing)
+          rm -rf modules_zip && mkdir -p modules_zip
+          cp -r ak3/modules/vendor modules_zip/
+          (cd modules_zip && zip -r -9 "../gta4l-sukisu-modules-${GITHUB_RUN_ID}.zip" vendor >/dev/null)
+          ls -lh "gta4l-sukisu-modules-${GITHUB_RUN_ID}.zip"
+
       - name: Upload kernel package
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: gta4l-sm6115-kernel-${{ github.run_id }}
           path: gta4l-sm6115-kernel-${{ github.run_id }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload AnyKernel3 zip
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta4l-sukisu-anykernel3-${{ github.run_id }}
+          path: gta4l-sukisu-anykernel3-${{ github.run_id }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload modules zip
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta4l-sukisu-modules-${{ github.run_id }}
+          path: gta4l-sukisu-modules-${{ github.run_id }}.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -253,15 +369,18 @@ jobs:
         if: always()
         run: |
           {
-            echo "### gta4l (sm6115) kernel build: ${{ job.status }}"
+            echo "### gta4l (sm6115) kernel + SukiSU-Nova/SUSFS build: ${{ job.status }}"
             echo
             echo "- Source: \`${GITHUB_REPOSITORY}@${GITHUB_SHA}\`"
-            echo "- Config: \`${BASE_DEFCONFIG}\` + \`${FRAGMENT_CONFIG}\`"
+            echo "- Config: \`${BASE_DEFCONFIG}\` + \`${FRAGMENT_CONFIG}\` + \`${SUKISU_CONFIG}\`"
             echo "- Toolchain: clang r416183b (\`LLVM=1\`), kernel $(make -s kernelversion 2>/dev/null || true)"
             if [ -f out/arch/arm64/boot/Image.gz ]; then
               echo "- Image.gz: $(du -h out/arch/arm64/boot/Image.gz | cut -f1)"
             fi
             if [ -f gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip ]; then
-              echo "- Package: gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip ($(du -h gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip | cut -f1))"
+              echo "- Full package: gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip ($(du -h gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip | cut -f1))"
+            fi
+            if [ -f gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip ]; then
+              echo "- AnyKernel3: gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip ($(du -h gta4l-sukisu-anykernel3-${GITHUB_RUN_ID}.zip | cut -f1))"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
