@@ -1,0 +1,266 @@
+name: Build gta4l (SM-T505 / sm6115) kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/gta4l-kernel-build
+    paths:
+      - '.github/workflows/build-kernel.yml'
+      - 'scripts/Makefile.extrawarn'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCH: arm64
+  KERNEL_OUT: out
+  # Samsung gta4l-common device tree: base defconfig + overlay fragment
+  # (must match TARGET_KERNEL_CONFIG in device/samsung/gta4l-common/BoardConfigCommon.mk)
+  BASE_DEFCONFIG: arch/arm64/configs/vendor/bengal-perf_defconfig
+  FRAGMENT_CONFIG: arch/arm64/configs/vendor/gta4l-common.config
+
+jobs:
+  build:
+    name: Build kernel (clang r416183b, LLVM=1)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache /usr/local/share/boost || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip rsync \
+            python3 perl ca-certificates git
+
+      - name: Fetch clang r416183b toolchain
+        run: |
+          git clone --depth 1 -b lineage-20.0 \
+            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git \
+            "$HOME/clang-r416183b"
+          "$HOME/clang-r416183b/bin/clang" --version
+          echo "$HOME/clang-r416183b/bin" >> "$GITHUB_PATH"
+
+      - name: Configure kernel (merge defconfig + gta4l fragment)
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          mkdir -p "${KERNEL_OUT}"
+
+          echo ">>> Step 1: base defconfig (${BASE_DEFCONFIG})"
+          make -s O="${KERNEL_OUT}" vendor/bengal-perf_defconfig
+
+          echo ">>> Step 2: merge gta4l-common fragment into base config"
+          # merge_config.sh must run with ARCH exported, otherwise its internal
+          # `make alldefconfig` falls back to the host arch.
+          scripts/kconfig/merge_config.sh -m -O "${KERNEL_OUT}" \
+            "${BASE_DEFCONFIG}" "${FRAGMENT_CONFIG}"
+
+          echo ">>> Step 3: resolve dependencies"
+          make -s O="${KERNEL_OUT}" olddefconfig
+
+          cp "${KERNEL_OUT}/.config" "${KERNEL_OUT}/.config.merged"
+
+          echo ">>> Step 4: verify gta4l/Samsung options survived the merge"
+          python3 - <<'PY'
+          import re, sys
+
+          def parse(path):
+              d = {}
+              for line in open(path):
+                  line = line.strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^# (CONFIG_\w+) is not set$', line)
+                  if m:
+                      d[m.group(1)] = 'n'
+                      continue
+                  m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
+                  if m:
+                      d[m.group(1)] = m.group(2)
+              return d
+
+          merged = parse('out/.config')
+          frag = parse('arch/arm64/configs/vendor/gta4l-common.config')
+
+          expected = {
+              'CONFIG_GTA4L_DTB': 'y',
+              'CONFIG_SEC_BSP': 'y',
+              'CONFIG_DRV_SAMSUNG': 'y',
+              'CONFIG_SEC_PARAM': 'y',
+              'CONFIG_HID_SAMSUNG': 'y',
+              'CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE': 'y',
+              'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE': 'y',
+              'CONFIG_SUSPEND_SKIP_SYNC': 'y',
+              'CONFIG_FAULT_AROUND_4KB': 'y',
+              'CONFIG_KSWAPD_CPU': '0',
+              'CONFIG_MMAP_READAROUND_LIMIT': '16',
+              'CONFIG_AFC': 'y',
+              'CONFIG_FUELGAUGE_CW2017': 'y',
+              'CONFIG_BATTERY_AGE_FORECAST': 'y',
+              'CONFIG_BATT_CISD': 'y',
+              'CONFIG_EXFAT_FS': 'y',
+              'CONFIG_PANIC_ON_OOPS': 'y',
+              'CONFIG_BUILD_ARM64_DT_OVERLAY': 'y' if 'CONFIG_BUILD_ARM64_DT_OVERLAY' in merged else None,
+          }
+          expected = {k: v for k, v in expected.items() if v is not None}
+
+          failed = False
+          for key, val in expected.items():
+              got = merged.get(key)
+              status = 'OK' if got == val else 'FAIL'
+              if status == 'FAIL':
+                  failed = True
+              print(f"{status:4s} {key} = {got} (expected {val})")
+
+          # Report every fragment entry that did not end up as requested.
+          # CONFIG_ARM64_LSE_ATOMICS has no prompt (derived from
+          # ARM64_USE_LSE_ATOMICS), so it can never be forced off from a fragment.
+          derived = {'CONFIG_ARM64_LSE_ATOMICS'}
+          mismatches = [(k, v, merged.get(k, '<missing>')) for k, v in frag.items()
+                        if merged.get(k, '<missing>') != v]
+          unexpected = [m for m in mismatches if m[0] not in derived]
+          if mismatches:
+              print("\nFragment entries not applied literally:")
+              for k, want, got in mismatches:
+                  print(f"  {k}: requested {want}, got {got}")
+          if unexpected:
+              print("\nERROR: gta4l fragment was not merged correctly")
+              failed = True
+
+          if failed:
+              sys.exit(1)
+          print("\nConfig merge verified.")
+          PY
+
+          echo ">>> Effective kernel release / config summary"
+          grep -E "^(CONFIG_LOCALVERSION|# CONFIG_LOCALVERSION_AUTO)" "${KERNEL_OUT}/.config" || true
+          grep -c "^CONFIG_.*=y" "${KERNEL_OUT}/.config" || true
+
+      - name: Build kernel image (Image.gz)
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 Image.gz 2>&1 | tee build.log
+
+      - name: Build device trees (dtbs)
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 dtbs 2>&1 | tee -a build.log || {
+            echo "dtbs target failed, checking for gta4l.dtb anyway";
+            ls -l "${KERNEL_OUT}"/arch/arm64/boot/dts/vendor/qcom/*.dtb || true;
+            exit 1;
+          }
+
+      - name: Build kernel modules
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          make -j"$(nproc)" O="${KERNEL_OUT}" LLVM=1 modules 2>&1 | tee -a build.log
+
+      - name: Package artifacts
+        if: success()
+        run: |
+          set -euo pipefail
+          OUT="${KERNEL_OUT}"
+          STAGE="package/gta4l-sm6115"
+          mkdir -p "${STAGE}/kernel" "${STAGE}/dtb" "${STAGE}/modules" "${STAGE}/config"
+
+          cp "${OUT}/arch/arm64/boot/Image.gz" "${STAGE}/kernel/Image.gz"
+          cp "${OUT}/arch/arm64/boot/Image" "${STAGE}/kernel/Image" 2>/dev/null || true
+          cp "${OUT}/System.map" "${STAGE}/kernel/System.map"
+          cp "${OUT}/.config" "${STAGE}/config/defconfig"
+          make -s O="${OUT}" ARCH=arm64 savedefconfig
+          cp "${OUT}/defconfig" "${STAGE}/config/savedefconfig" || true
+
+          # Device trees
+          find "${OUT}/arch/arm64/boot/dts" -name "gta4l*.dtb" -exec cp {} "${STAGE}/dtb/" \; || true
+          find "${OUT}/arch/arm64/boot/dts" -name "*.dtbo" -exec cp {} "${STAGE}/dtb/" \; || true
+
+          # Kernel modules (vendored module layout used by Lineage)
+          find "${OUT}" -name "*.ko" -exec cp --parents {} "${STAGE}/modules/" \;
+          MOD_COUNT=$(find "${STAGE}/modules" -name "*.ko" | wc -l)
+          echo "Collected ${MOD_COUNT} kernel modules"
+
+          # Build info
+          {
+            echo "repo: ${GITHUB_REPOSITORY}"
+            echo "commit: ${GITHUB_SHA}"
+            echo "run: ${GITHUB_RUN_ID}"
+            echo "clang: $("$HOME/clang-r416183b/bin/clang" --version | head -1)"
+            echo "config: ${BASE_DEFCONFIG} + ${FRAGMENT_CONFIG}"
+          } > "${STAGE}/BUILD_INFO.txt"
+          cp build.log "${STAGE}/build.log"
+
+          (cd package && zip -r -9 "../gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip" gta4l-sm6115 >/dev/null)
+          ls -lh "gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip"
+
+          # Small, convenient artifact with just what is needed to repack boot.img
+          mkdir -p quick
+          cp "${STAGE}/kernel/Image.gz" quick/Image.gz
+          cp "${STAGE}/dtb/gta4l.dtb" quick/ 2>/dev/null || true
+          ls -lh quick
+
+      - name: Upload kernel package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta4l-sm6115-kernel-${{ github.run_id }}
+          path: gta4l-sm6115-kernel-${{ github.run_id }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Image.gz + dtb (quick)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta4l-Image.gz-${{ github.run_id }}
+          path: quick/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            build.log
+            out/.config
+            out/.config.merged
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### gta4l (sm6115) kernel build: ${{ job.status }}"
+            echo
+            echo "- Source: \`${GITHUB_REPOSITORY}@${GITHUB_SHA}\`"
+            echo "- Config: \`${BASE_DEFCONFIG}\` + \`${FRAGMENT_CONFIG}\`"
+            echo "- Toolchain: clang r416183b (\`LLVM=1\`), kernel $(make -s kernelversion 2>/dev/null || true)"
+            if [ -f out/arch/arm64/boot/Image.gz ]; then
+              echo "- Image.gz: $(du -h out/arch/arm64/boot/Image.gz | cut -f1)"
+            fi
+            if [ -f gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip ]; then
+              echo "- Package: gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip ($(du -h gta4l-sm6115-kernel-${GITHUB_RUN_ID}.zip | cut -f1))"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
