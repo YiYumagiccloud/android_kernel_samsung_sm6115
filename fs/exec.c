@@ -1734,7 +1734,7 @@ static int exec_binprm(struct linux_binprm *bprm)
 #ifdef CONFIG_KSU_SUSFS
 extern bool ksu_su_compat_enabled;
 extern bool __ksu_is_allow_uid_for_current(uid_t uid);
-extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
 				void *envp, int *flags);
 extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 			void *envp, int *flags, int *retval);
@@ -1750,6 +1750,7 @@ static int __do_execve_file(int fd, struct filename *filename,
 	int retval;
 #ifdef CONFIG_KSU_SUSFS
 	bool is_su_session = false;
+	int ksu_ret;
 #endif
 
 	if (IS_ERR(filename))
@@ -1757,8 +1758,13 @@ static int __do_execve_file(int fd, struct filename *filename,
 #ifdef CONFIG_KSU_SUSFS
 	if (likely(susfs_is_current_proc_no_su()))
 		goto orig_flow;
+	/* ksu_handle_execveat() dispatches the init second_stage / first-zygote
+	 * boot hooks (apply_kernelsu_rules, cache_sid, on_post_fs_data, track_throne)
+	 * and then the su-compat handler. Calling sucompat directly skips all of
+	 * the kernel-side initialization. */
+	ksu_ret = ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 	if (likely(ksu_su_compat_enabled))
-		is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+		is_su_session = !ksu_ret;
 orig_flow:
 #endif
 
